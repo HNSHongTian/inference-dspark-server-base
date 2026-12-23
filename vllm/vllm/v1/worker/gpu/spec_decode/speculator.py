@@ -66,6 +66,22 @@ class BaseSpeculator(ABC):
         pass
 
 
+def _draft_input_hidden_size(vllm_config: VllmConfig) -> int:
+    spec = vllm_config.speculative_config
+    assert spec is not None and spec.draft_model_config is not None
+    draft = spec.draft_model_config
+    width = draft.get_hidden_size()
+    if spec.method == "mtp":
+        target = vllm_config.model_config.hf_config
+        # Xing4 applies output_contract before MTP, even with hc_mult > 1.
+        if getattr(target, "model_type", None) == "xing4_0" or (
+            "Xing4_0ForCausalLM" in (getattr(target, "architectures", None) or ())
+        ):
+            return width
+    # DeepSeek V4 passes the uncontracted pre-hc_head residual to MTP.
+    return width * getattr(draft.hf_config, "hc_mult", 1)
+
+
 class DraftModelSpeculator(BaseSpeculator):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
@@ -85,12 +101,7 @@ class DraftModelSpeculator(BaseSpeculator):
         # We need to get the hidden size from the draft model config because
         # the draft model's hidden size can be different from the target model's
         # hidden size (e.g., Llama 3.3 70B).
-        self.hidden_size = self.draft_model_config.get_hidden_size()
-        # Widen for HC-multiplexed residuals (e.g. DeepSeek V4 feeds the MTP
-        # draft the target's pre-hc_head (T, hc_mult * hidden_size) residual).
-        # Non-HC models default to hc_mult=1 and are unaffected.
-        hc_mult = getattr(self.draft_model_config.hf_config, "hc_mult", 1)
-        self.hidden_size = self.hidden_size * hc_mult
+        self.hidden_size = _draft_input_hidden_size(vllm_config)
         self.vocab_size = self.draft_model_config.get_vocab_size()
         self.dtype = vllm_config.model_config.dtype
         self.use_fp64_gumbel = vllm_config.model_config.use_fp64_gumbel

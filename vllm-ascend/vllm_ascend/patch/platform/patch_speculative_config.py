@@ -69,7 +69,9 @@ def hf_config_override(hf_config: PretrainedConfig) -> PretrainedConfig:
                 updates[name] = value
         hf_config.update(updates)
 
-    if hf_config.model_type in ("deepseek_v3", "deepseek_v32", "deepseek_v4", "glm_moe_dsa"):
+    if hf_config.model_type in (
+        "deepseek_v3", "deepseek_v32", "deepseek_v4", "glm_moe_dsa", "xing4_0"
+    ) or initial_architecture == "Xing4_0ForCausalLM":
         target_model_type = hf_config.model_type
         hf_config.model_type = "deepseek_mtp"
     if hf_config.model_type == "deepseek_mtp":
