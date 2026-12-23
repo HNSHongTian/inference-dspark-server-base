@@ -36,6 +36,12 @@ def init_speculator(
     """
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
+    if "mtp1_dspark6" in (vllm_config.additional_config or {}):
+        if not speculative_config.use_dspark() or dflash_tree_spec_enabled(vllm_config):
+            raise ValueError("mtp1_dspark6 requires chain DSpark with tree speculation disabled")
+        from .mtp1_dspark6 import AscendMTP1DSpark6
+
+        return AscendMTP1DSpark6(vllm_config, device)
     if speculative_config.use_dspark():
         if dflash_tree_spec_enabled(vllm_config) and _is_tree_dspark(
             speculative_config

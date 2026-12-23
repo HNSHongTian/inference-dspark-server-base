@@ -183,6 +183,8 @@ class NPUModelRunner(GPUModelRunner):
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         with graph_manager_wrapper(self):
             super().initialize_kv_cache(kv_cache_config)
+            if hasattr(self.speculator, "validate_bound_caches"):
+                self.speculator.validate_bound_caches()
 
             # GPUModelRunner constructs the community PCP manager while initializing
             # the KV cache. Replace it with the Ascend subclass.
