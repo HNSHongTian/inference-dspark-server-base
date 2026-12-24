@@ -118,25 +118,32 @@ def build_attn_metadata(
     model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     for_cudagraph_capture: bool = False,
     causal: bool | Mapping[int, bool] = True,
-    tree_visibility: torch.Tensor | None = None,
-    slot_positions: torch.Tensor | None = None,
-    is_prefilling: torch.Tensor | None = None,
-    parallel_draft_seq_lens_cpu: torch.Tensor | None = None,
-    parallel_draft_num_reject_cpu: torch.Tensor | None = None,
-    parallel_draft_num_reject_event: Any | None = None,
-    parallel_draft_num_reject_num_reqs: int = 0,
 ) -> dict[str, Any]:
     """Build attention metadata for Ascend NPUs."""
     # TODO(Ronald1995): optimize AscendCommonAttentionMetadata.
-    # Draft-model metadata builders do not currently pass num_input_tokens.
-    # Infer it from the already padded token count so TND FULL-graph metadata
-    # covers the same query rows as the captured dummy batch.
-    if num_input_tokens <= 0:
-        num_input_tokens = num_tokens
-    query_start_loc_cpu = align_padded_query_start_loc(
-        query_start_loc_cpu,
-        num_input_tokens,
-    )
+    # ---- Ascend patch: keep FIA's TND layout constraint satisfied ----------
+    # FIA (input_layout="TND") requires queryT == actual_seq_lengths_q[-1], and
+    # `actual_seq_lengths_q` is derived from `query_start_loc_cpu`. Speculative
+    # decoding pads the batch up to a captured graph size: the target path pads
+    # the tail in NPUModelRunner._pad_query_start_loc_for_fia, but upstream's
+    # draft metadata builder (_build_draft_attn_metadata) clamps the padding
+    # slots at the *real* token count instead:
+    #   clamp(arange[: num_reqs_padded + 1], max=num_reqs) * num_query_per_req
+    # so a padded draft replay fails with
+    #   "queryT(14) must be equal to the last element of actualSequenceLengthQ(7)"
+    #   (aclnnFusedInferAttentionScoreV3, error 561002)
+    # Every request of a padded decode batch contributes the same number of
+    # query tokens (num_tokens // num_reqs), so rebuild that uniform
+    # progression here. It is a no-op whenever query_start_loc is already
+    # padded (target path, eager draft, non-uniform prefill batches).
+    if num_reqs > 0 and num_tokens > 0 and num_tokens % num_reqs == 0:
+        if len(query_start_loc_cpu) > num_reqs and int(query_start_loc_cpu[num_reqs]) < num_tokens:
+            query_start_loc_cpu = torch.arange(
+                num_reqs + 1,
+                dtype=query_start_loc_cpu.dtype,
+                device=query_start_loc_cpu.device,
+            ) * (num_tokens // num_reqs)
+    # -----------------------------------------------------------------------
 
     # seq_lens_np is used for ascend npus, it maybe None in spec_decode case,
     # we fill it with max_seq_len in case `attn_metadata_builder.build` raise
@@ -177,14 +184,6 @@ def build_attn_metadata(
             num_input_tokens=num_input_tokens,
             max_seq_len=max_seq_len,
             causal=group_causal,
-            tree_visibility=tree_visibility,
-            slot_positions=slot_positions,
-            for_cudagraph_capture=for_cudagraph_capture,
-            is_prefilling=is_prefilling,
-            parallel_draft_seq_lens_cpu=parallel_draft_seq_lens_cpu,
-            parallel_draft_num_reject_cpu=parallel_draft_num_reject_cpu,
-            parallel_draft_num_reject_event=parallel_draft_num_reject_event,
-            parallel_draft_num_reject_num_reqs=parallel_draft_num_reject_num_reqs,
             **common_attn_metadata_extra_kwargs,
         )
 
@@ -209,21 +208,6 @@ def build_attn_metadata(
             for layer_name in attn_group.layer_names:
                 attn_metadata[layer_name] = metadata
     return attn_metadata
-
-
-def align_padded_query_start_loc(
-    query_start_loc_cpu: torch.Tensor,
-    num_input_tokens: int,
-) -> torch.Tensor:
-    """Make the final padded request cover the remaining FIA TND query rows."""
-    if (
-        query_start_loc_cpu.numel() == 0
-        or int(query_start_loc_cpu[-1]) >= num_input_tokens
-    ):
-        return query_start_loc_cpu
-    query_start_loc_cpu = query_start_loc_cpu.clone()
-    query_start_loc_cpu[-1] = num_input_tokens
-    return query_start_loc_cpu
 
 
 def build_attn_state(
@@ -552,17 +536,11 @@ _BUILD_ATTN_METADATA_MODULE = vllm.v1.worker.gpu.spec_decode.speculator
 
 
 @contextmanager
-def build_attn_metadata_wrapper(extra_kwargs: dict[str, Any] | None = None):
+def build_attn_metadata_wrapper():
     """Context manager to override attention metadata building for Ascend NPUs."""
     original_func = _BUILD_ATTN_METADATA_MODULE.build_attn_metadata
-
-    def _build_attn_metadata(*args, **kwargs):
-        if extra_kwargs and not args:
-            kwargs = {**extra_kwargs, **kwargs}
-        return build_attn_metadata(*args, **kwargs)
-
     try:
-        _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = _build_attn_metadata
+        _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = build_attn_metadata
         yield
     finally:
         _BUILD_ATTN_METADATA_MODULE.build_attn_metadata = original_func

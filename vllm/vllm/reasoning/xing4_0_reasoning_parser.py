@@ -1,11 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Copyright The XingChen Authors.
+#
+# Reasoning parser plugin for Xing4_0 models.
+# Usage:
+#   vllm serve <model> \
+#       --reasoning-parser xing4_0 \
+#       --reasoning-parser-plugin xing4_0_reasoning_parser.py
 
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
-from vllm.entrypoints.generate.base.protocol import DeltaMessage
-from vllm.reasoning import ReasoningParser
+from vllm.entrypoints.openai.engine.protocol import DeltaMessage
+from vllm.reasoning.abs_reasoning_parsers import (
+    ReasoningParser,
+    ReasoningParserManager,
+)
 
 if TYPE_CHECKING:
     from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -18,8 +27,9 @@ START_THINK = "<think>"
 END_THINK = "</think>"
 
 
+@ReasoningParserManager.register_module("xing4_0")
 class Xing4_0ReasoningParser(ReasoningParser):
-    """Reasoning parser for Xing4_0 models.
+    """Reasoning parser for xing4_0 models.
 
     NOTE: the chat template injects the ``<think>`` / ``</think>`` markers into
     the *prompt* via ``add_generation_prompt``; the model itself does not emit
@@ -42,12 +52,6 @@ class Xing4_0ReasoningParser(ReasoningParser):
         # explicitly disables thinking, the generated output is pure content
         # and contains no ``</think>`` marker. Defaults to ``False`` (thinking
         # on) so behaviour stays safe even if ``adjust_request`` is not called.
-        #
-        # NOTE: ``extract_reasoning`` re-derives this flag from the request's
-        # ``chat_template_kwargs`` because the API server may run
-        # ``adjust_request`` on a *different* parser instance than the one
-        # that performs extraction (see ``OnlineRenderer.render_chat``), so
-        # instance state is not reliable for the non-streaming path.
         self._reasoning_disabled: bool = False
 
         self.start_token = START_THINK
@@ -74,22 +78,6 @@ class Xing4_0ReasoningParser(ReasoningParser):
     # Per-request setup
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _is_reasoning_disabled(request) -> bool:
-        """Resolve the ``enable_thinking`` flag from a request.
-
-        Reads from ``request.chat_template_kwargs`` directly so the result is
-        correct regardless of which parser instance runs extraction (the API
-        server may call ``adjust_request`` on a throwaway parser, leaving the
-        instance used for ``extract_reasoning`` with stale state).
-        """
-        kwargs = getattr(request, "chat_template_kwargs", None)
-        if isinstance(kwargs, dict):
-            value = kwargs.get("enable_thinking", kwargs.get("thinking"))
-            if value is not None:
-                return not bool(value)
-        return False
-
     def adjust_request(self, request):
         """Capture whether thinking is disabled for this request.
 
@@ -99,7 +87,13 @@ class Xing4_0ReasoningParser(ReasoningParser):
         never leak state between requests.
         """
         request.skip_special_tokens = False
-        self._reasoning_disabled = self._is_reasoning_disabled(request)
+        enabled = True
+        kwargs = getattr(request, "chat_template_kwargs", None)
+        if isinstance(kwargs, dict):
+            value = kwargs.get("enable_thinking", kwargs.get("thinking"))
+            if value is not None:
+                enabled = bool(value)
+        self._reasoning_disabled = not enabled
         return request
 
     # ------------------------------------------------------------------
@@ -155,10 +149,7 @@ class Xing4_0ReasoningParser(ReasoningParser):
         # (the marker already sits at the end of the prompt). The whole output
         # is regular content, not reasoning.
         if self.end_token not in text:
-            # Resolve the flag from the request rather than instance state,
-            # because the parser instance running extraction may not be the
-            # one ``adjust_request`` was called on.
-            if self._is_reasoning_disabled(request):
+            if self._reasoning_disabled:
                 # reasoning=None, content=text (thinking off)
                 return None, text or None
             return text or None, None
@@ -270,3 +261,4 @@ class Xing4_0ReasoningParser(ReasoningParser):
             if depth > 0:
                 count += 1
         return count
+

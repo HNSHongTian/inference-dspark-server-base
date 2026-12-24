@@ -2,16 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU-only unit tests for ExampleHiddenStatesConnector KV-cache-group logic."""
 
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
-from safetensors.torch import load_file, save_file
 
-from vllm.distributed.kv_transfer.kv_connector.v1 import (
-    example_hidden_states_connector as connector_module,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.example_hidden_states_connector import (  # noqa: E501
     ExampleHiddenStatesConnector,
 )
@@ -129,54 +124,3 @@ def test_find_group_id_errors_clearly_when_absorbed_by_mla_swa_verifier():
     cfg = SimpleNamespace(kv_cache_groups=groups)
     with pytest.raises(ValueError, match="MLA verifiers are unsupported"):
         ExampleHiddenStatesConnector._find_cache_kv_group_id(cfg)
-
-
-# ---- atomic hidden-states publication ---------------------------------------
-
-
-def test_write_tensors_publishes_atomically(monkeypatch, tmp_path):
-    target = tmp_path / "hs_1.safetensors"
-    temporary_paths: list[Path] = []
-
-    def recording_save_file(tensors, filename):
-        path = Path(filename)
-        temporary_paths.append(path)
-        assert path.parent == target.parent
-        assert path != target
-        save_file(tensors, filename)
-
-    monkeypatch.setattr(connector_module, "save_file", recording_save_file)
-    tensors = {"hidden_states": torch.arange(8, dtype=torch.float32)}
-    event = SimpleNamespace(synchronize=lambda: None)
-
-    ExampleHiddenStatesConnector._write_tensors(
-        tensors, event, str(target), lock_fd=None
-    )
-
-    assert temporary_paths and not temporary_paths[0].exists()
-    assert torch.equal(load_file(target)["hidden_states"], tensors["hidden_states"])
-
-
-def test_write_tensors_preserves_old_file_when_write_fails(monkeypatch, tmp_path):
-    target = tmp_path / "hs_1.safetensors"
-    old_tensors = {"hidden_states": torch.zeros(8, dtype=torch.float32)}
-    save_file(old_tensors, target)
-    old_bytes = target.read_bytes()
-
-    def failing_save_file(tensors, filename):
-        Path(filename).write_bytes(b"partial")
-        raise OSError("simulated filesystem failure")
-
-    monkeypatch.setattr(connector_module, "save_file", failing_save_file)
-    event = SimpleNamespace(synchronize=lambda: None)
-
-    with pytest.raises(OSError, match="simulated filesystem failure"):
-        ExampleHiddenStatesConnector._write_tensors(
-            {"hidden_states": torch.ones(8, dtype=torch.float32)},
-            event,
-            str(target),
-            lock_fd=None,
-        )
-
-    assert target.read_bytes() == old_bytes
-    assert not list(tmp_path.glob(f".{target.name}.*.tmp"))

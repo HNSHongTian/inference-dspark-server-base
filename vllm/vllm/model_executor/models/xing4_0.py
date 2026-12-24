@@ -1,17 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Inference-only Xing4_0 model.
 
-Xing4_0 reuses the DeepSeek-V2/V3 backbone (MLA attention, MoE block,
-optional DSA indexer) and replaces the standard residual connection with
-Manifold-constrained Hyper-Connections (mHC): the residual stream is expanded
-into ``hc_mult`` parallel streams that are mixed by
-input-dependent, doubly-stochastic matrices produced by a Sinkhorn-Knopp
-projection.
+Xing4_0 reuses the DeepSeek-V2/V3 backbone (MLA attention, MoE block) and
+replaces the standard residual connection with Manifold-constrained
+Hyper-Connections (mHC): the residual stream is expanded into ``hc_mult``
+parallel streams that are mixed by input-dependent, doubly-stochastic
+matrices produced by a Sinkhorn-Knopp projection.
 
 The mHC math is identical to DeepSeek-V4's, so instead of private kernels this
 implementation reuses the shared, platform-dispatched ops from
 ``vllm.model_executor.layers.mhc`` (``mhc_pre`` / ``mhc_post``).
-A local custom op (``xing4_0_transpose_contiguous``) ensures the transposed
+A local custom op (``Xing4_0_transpose_contiguous``) ensures the transposed
 ``comb_mix`` is C-contiguous for the tilelang ``mhc_post`` kernel in a way that
 ``torch.compile`` cannot elide.
 Checkpoint-to-op parameter mapping:
@@ -19,11 +18,6 @@ Checkpoint-to-op parameter mapping:
     fn       <- {attn,ffn}_hc.mapping_weight  (fp32, (n^2 + 2n, n*C))
     hc_scale <- [alpha_pre, alpha_post, alpha_res]  (fp32, (3,))
     hc_base  <- {attn,ffn}_hc.bias            (fp32, (n^2 + 2n,))
-
-Both DSA (``model_type=deepseek_v32`` with ``index_topk`` and
-``index_n_heads``) and non-DSA (``model_type=deepseek_v3``) variants are
-supported. DSA detection requires both ``index_topk`` and ``index_n_heads``
-to be present in the config.
 """
 
 import os
@@ -268,7 +262,6 @@ class Xing4_0DecoderLayer(nn.Module):
         vllm_config: VllmConfig,
         prefix: str,
         config=None,
-        topk_indices_buffer: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
         if config is None:
@@ -314,7 +307,6 @@ class Xing4_0DecoderLayer(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             prefix=f"{prefix}.self_attn",
-            topk_indices_buffer=topk_indices_buffer,
         )
 
         if (
@@ -471,38 +463,6 @@ class Xing4_0Model(nn.Module):
             }
 
         self.vocab_size = config.vocab_size
-        self.is_v32 = (
-            getattr(config, "index_topk", None) is not None
-            and getattr(config, "index_n_heads", None) is not None
-        )
-        if self.is_v32:
-            topk_tokens = config.index_topk
-            topk_indices_buffer = torch.empty(
-                vllm_config.scheduler_config.max_num_batched_tokens,
-                topk_tokens,
-                dtype=torch.int32,
-                device=self.device,
-            )
-        else:
-            topk_indices_buffer = None
-            # Non-DSA checkpoints may carry DSA fields set to ``null`` in
-            # config.json (e.g. ``index_topk: null``).  ``hasattr`` returns
-            # True for attributes whose value is None, so the base class
-            # DeepseekV2MLAAttention — which checks
-            # ``hasattr(config, "index_topk")`` — would falsely detect a DSA
-            # model and crash inside Indexer with NoneType * NoneType.
-            # Delete all stale DSA attributes whose value is None so that
-            # downstream classes see a clean non-DSA config.
-            for _attr in ("index_topk", "index_n_heads", "index_head_dim"):
-                if hasattr(config, _attr) and getattr(config, _attr) is None:
-                    delattr(config, _attr)
-                    logger.info(
-                        "xing4_0: non-DSA checkpoint has stale '%s' "
-                        "set to None; deleted to prevent false DSA "
-                        "detection.",
-                        _attr,
-                    )
-
         if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
@@ -518,7 +478,6 @@ class Xing4_0Model(nn.Module):
             lambda prefix: Xing4_0DecoderLayer(
                 vllm_config,
                 prefix,
-                topk_indices_buffer=topk_indices_buffer,
             ),
             prefix=f"{prefix}.layers",
         )
@@ -709,3 +668,4 @@ class Xing4_0ForCausalLM(DeepseekV2ForCausalLM):
                 self.moe_layers.append(layer.mlp.experts)
         if example_moe is not None:
             self.extract_moe_parameters(example_moe)
+

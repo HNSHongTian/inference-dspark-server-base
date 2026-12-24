@@ -32,7 +32,7 @@ class AscendDFlashSpeculator(DFlashSpeculator):
 
         def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
             num_tokens_padded = num_reqs_padded * self.num_query_per_req
-            with build_attn_metadata_wrapper(self._draft_metadata_kwargs()):
+            with build_attn_metadata_wrapper():
                 attn_metadata = self._build_draft_attn_metadata(
                     num_reqs=self.input_batch.num_reqs,
                     num_reqs_padded=num_reqs_padded,
@@ -44,7 +44,7 @@ class AscendDFlashSpeculator(DFlashSpeculator):
 
         def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):
             num_tokens_padded = num_reqs_padded * self.num_query_per_req
-            with build_attn_metadata_wrapper(self._draft_metadata_kwargs()):
+            with build_attn_metadata_wrapper():
                 attn_metadata = self._build_draft_attn_metadata(
                     num_reqs=self.input_batch.num_reqs,
                     num_reqs_padded=num_reqs_padded,
@@ -57,10 +57,6 @@ class AscendDFlashSpeculator(DFlashSpeculator):
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
-
-    def _draft_metadata_kwargs(self) -> dict[str, Any]:
-        """Extra build_attn_metadata arguments supplied by a speculator."""
-        return {}
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         super().init_cudagraph_manager(cudagraph_mode)
@@ -127,7 +123,7 @@ class AscendDFlashSpeculator(DFlashSpeculator):
         is_profile: bool = False,
     ) -> torch.Tensor:
         self.input_batch = input_batch
-        with build_attn_metadata_wrapper(self._draft_metadata_kwargs()):
+        with build_attn_metadata_wrapper():
             return super().propose(
                 input_batch,
                 attn_metadata,

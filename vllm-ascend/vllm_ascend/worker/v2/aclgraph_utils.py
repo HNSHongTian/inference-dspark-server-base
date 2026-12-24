@@ -18,7 +18,6 @@
 #
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import replace
 from typing import Any
 
 import torch
@@ -66,16 +65,6 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         model_runner: Any,
         lora_capture_cases: list[int] | None = None,
     ):
-        from vllm_ascend.worker.v2.spec_decode import tree_target_query_len
-
-        tree_query_len = tree_target_query_len(vllm_config)
-        self.tree_query_len = tree_query_len
-        if tree_query_len is not None and decode_query_len != tree_query_len:
-            raise ValueError(
-                "TreeDSpark graph query width does not match the scheduler: "
-                f"decode_query_len={decode_query_len}, "
-                f"tree_query_len={tree_query_len}."
-            )
         super().__init__(
             vllm_config,
             device,
@@ -98,85 +87,6 @@ class ModelAclGraphManager(ModelCudaGraphManager):
         # so we need to set graph params before capture full graph.
         if super().needs_capture():
             set_graph_params(self.capture_sizes)
-        if tree_query_len is not None:
-            required_tokens = min(
-                self.max_num_reqs * tree_query_len,
-                vllm_config.scheduler_config.max_num_batched_tokens,
-            )
-            if required_tokens > self.compilation_config.max_cudagraph_capture_size:
-                logger.warning_once(
-                    "TreeDSpark graph capture is too small for the maximum "
-                    "batch: required_tokens=%d, max_capture_tokens=%d. "
-                    "Larger decode batches will fall back to eager.",
-                    required_tokens,
-                    self.compilation_config.max_cudagraph_capture_size,
-                )
-
-    def dispatch(
-        self,
-        num_reqs: int,
-        num_tokens: int,
-        uniform_token_count: int | None,
-        num_active_loras: int,
-    ) -> BatchExecutionDescriptor:
-        desc = super().dispatch(
-            num_reqs,
-            num_tokens,
-            uniform_token_count,
-            num_active_loras,
-        )
-        if (
-            desc.cg_mode == CUDAGraphMode.NONE
-            and self.tree_query_len is not None
-            and uniform_token_count == self.tree_query_len
-        ):
-            logger.warning_once(
-                "TreeDSpark FULL graph miss: num_reqs=%d, num_tokens=%d, "
-                "query_len=%d, capture_sizes=%s.",
-                num_reqs,
-                num_tokens,
-                self.tree_query_len,
-                self.capture_sizes,
-            )
-        return desc
-
-    def _init_candidates(self) -> None:
-        super()._init_candidates()
-        self._reshape_tree_verify_full_descs()
-
-    def _reshape_tree_verify_full_descs(self) -> None:
-        """Capture tree verification as uniform ``1 + budget`` query batches."""
-        from vllm_ascend.worker.v2.spec_decode import (
-            dflash_tree_spec_enabled,
-            tree_target_query_len,
-        )
-
-        if not dflash_tree_spec_enabled(self.vllm_config):
-            return
-        query_len = tree_target_query_len(self.vllm_config)
-        if query_len is None or query_len <= 1:
-            return
-        full_descs = self._capture_descs.get(CUDAGraphMode.FULL)
-        if not full_descs:
-            return
-
-        remap: dict[int, BatchExecutionDescriptor] = {}
-        reshaped: list[BatchExecutionDescriptor] = []
-        for orig in full_descs:
-            desc = orig
-            if orig.num_tokens > 0 and orig.num_tokens % query_len == 0:
-                desc = replace(
-                    orig,
-                    num_reqs=orig.num_tokens // query_len,
-                    uniform_token_count=query_len,
-                )
-            remap[id(orig)] = desc
-            reshaped.append(desc)
-        self._capture_descs[CUDAGraphMode.FULL] = reshaped
-        for key, descriptors in self._candidates.items():
-            self._candidates[key] = [
-                remap.get(id(descriptor), descriptor) for descriptor in descriptors
-            ]
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
@@ -280,17 +190,6 @@ class ModelWithContext(nn.Module):
 
     def markov_bias(self, markov_embed: torch.Tensor):
         return self.original_model.markov_bias(markov_embed)
-
-    def markov_init_state(self, batch_size: int):
-        return self.original_model.markov_init_state(batch_size)
-
-    def markov_step(
-        self,
-        state: torch.Tensor,
-        token_ids: torch.Tensor,
-        hidden_states: torch.Tensor,
-    ):
-        return self.original_model.markov_step(state, token_ids, hidden_states)
 
     def map_draft_to_target(self, draft_ids: torch.Tensor):
         return self.original_model.map_draft_to_target(draft_ids)

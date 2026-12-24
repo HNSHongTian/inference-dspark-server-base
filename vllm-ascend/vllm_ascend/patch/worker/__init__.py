@@ -75,8 +75,3 @@ import vllm_ascend.patch.worker.patch_v2.patch_dflash_speculator  # noqa
 # only patch routed experts capture in main2main.
 import vllm_ascend.patch.worker.patch_routed_experts_capture  # noqa
 
-# Debug-only probe for AscendCL event lifetimes (no-op unless
-# VLLM_ASCEND_TRACE_NPU_EVENTS=1). Used to localise the "
-# rtEventDestroy / aclrtDestroyEventImpl" worker segfault; delete together with
-# vllm_ascend/patch/worker/patch_trace_npu_events.py when done.
-import vllm_ascend.patch.worker.patch_trace_npu_events  # noqa

@@ -434,3 +434,4 @@ def rope_forward_triton_siso(
             "Please check whether you call rope_forward_triton correctly."
         )
     return qk
+

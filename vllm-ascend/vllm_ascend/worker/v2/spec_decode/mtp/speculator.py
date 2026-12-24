@@ -26,13 +26,4 @@ class AscendMTPSpeculator(AscendAutoRegressiveSpeculator, MTPSpeculator):
     """Ascend MTP speculator (MLA draft). All MLA handling is in the base
     (AscendAutoRegressiveSpeculator)"""
 
-    def load_model(self, target_model):
-        super().load_model(target_model)
-        from vllm.logger import init_logger
-
-        hf = self.draft_model_config.hf_config
-        init_logger(__name__).info(
-            "MTP runtime model_type=%s architecture=%s n_predict=%s hc_mult=%s input_width=%d",
-            hf.model_type, hf.architectures[0], getattr(hf, "n_predict", None),
-            getattr(hf, "hc_mult", 1), self.hidden_states.shape[-1],
-        )
+    pass

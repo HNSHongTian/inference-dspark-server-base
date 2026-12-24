@@ -68,3 +68,4 @@ def _patch_fused_h_res_h_post_bda_inference(
 
 Xing4_0MHC.forward = _patch_forward
 Xing4_0MHC.fused_h_res_h_post_bda_inference = _patch_fused_h_res_h_post_bda_inference
+

@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import errno
 import fcntl
 import os
-import tempfile
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
@@ -32,51 +30,6 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
-
-
-def _fsync_path(path: str) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def _atomic_save_file(tensors: dict[str, torch.Tensor], filename: str) -> None:
-    """Publish a safetensors file without exposing partially written data."""
-    directory = os.path.dirname(filename) or "."
-    prefix = f".{os.path.basename(filename)}."
-    fd, tmp_filename = tempfile.mkstemp(
-        dir=directory, prefix=prefix, suffix=".tmp"
-    )
-    os.close(fd)
-
-    try:
-        save_file(tensors, tmp_filename)
-        _fsync_path(tmp_filename)
-        os.replace(tmp_filename, filename)
-    except BaseException:
-        try:
-            os.unlink(tmp_filename)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            logger.warning(
-                "Could not remove temporary hidden-states file %s",
-                tmp_filename,
-                exc_info=True,
-            )
-        raise
-
-    try:
-        _fsync_path(directory)
-    except OSError as exc:
-        if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EBADF):
-            logger.warning(
-                "Could not fsync hidden-states directory %s",
-                directory,
-                exc_info=True,
-            )
 
 
 def extract_from_kv_cache(
@@ -371,7 +324,7 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         filename: str,
         lock_fd: int | None,
     ) -> None:
-        """Thread worker: wait for async DtoH copy, publish atomically, unlock.
+        """Thread worker: wait for async DtoH copy, write to disk, release lock.
 
         ``lock_fd`` is an open file descriptor on the companion ``.lock``
         file with ``LOCK_EX`` already held.  Closing it releases the lock,
@@ -379,7 +332,7 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         """
         try:
             event.synchronize()
-            _atomic_save_file(tensors, filename)
+            save_file(tensors, filename)
         finally:
             if lock_fd is not None:
                 os.close(lock_fd)  # releases LOCK_EX
@@ -567,21 +520,7 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
         the hidden states from the KV cache.
         """
         req_id = request.request_id
-        filename = self._request_filenames.pop(req_id, None)
-        if filename is None or self._is_aborted(request):
-            # The request was aborted before it was ever scheduled (client
-            # disconnect / timeout while the engine was still loading, or a
-            # request aborted twice), or it was aborted after scheduling.
-            # Either way the client is gone: there is no hidden-states file to
-            # save and no blocks to delay.  Raising here would crash
-            # EngineCore from the abort path and take the whole server down
-            # with a KeyError.
-            logger.debug(
-                "request_finished for unscheduled/aborted request %s; "
-                "no hidden states to save",
-                req_id,
-            )
-            return False, None
+        filename = self._request_filenames.pop(req_id)
         kv_params = request.kv_transfer_params or {}
         if kv_params.get("include_output_tokens", False):
             # Exclude the final token — it was the model's output, never an
@@ -603,15 +542,6 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
             block_ids=list(block_ids),
         )
         return True, {"hidden_states_path": filename}
-
-    @staticmethod
-    def _is_aborted(request: "Request") -> bool:
-        """True when the scheduler finished this request as aborted."""
-        try:
-            from vllm.v1.request import RequestStatus
-        except Exception:  # pragma: no cover - import must not break aborts
-            return False
-        return getattr(request, "status", None) == RequestStatus.FINISHED_ABORTED
 
     def get_finished(
         self, finished_req_ids: set[str]

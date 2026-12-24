@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import copy
+import os
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
@@ -67,6 +68,27 @@ from vllm_ascend.utils import check_gdn_layer, enable_sp, lmhead_tp_enable
 
 # Currently we will fix block size to a small one since `num_reqs` can't be too large
 _PREPARE_INPUTS_BLOCK_SIZE = 4
+
+
+# --- DSPARK PROBE BEGIN (temporary debugging aid; safe to delete) ----------
+# One-shot logging + ablations used to localise DSpark acceptance loss.
+#   DSPARK_ABLATE_MARKOV=skip  -> never add the Markov bias
+#   DSPARK_ABLATE_MARKOV=zero  -> add an all-zero bias (shapes/code path intact)
+#   DSPARK_SKIP_D2T=1          -> keep draft-space ids (skip map_draft_to_target)
+# Default (no env var) = unchanged behaviour, only a one-shot info log.
+_DSPARK_PROBE_DONE: set[str] = set()
+
+
+def _dspark_probe_once(key: str) -> bool:
+    if key in _DSPARK_PROBE_DONE:
+        return False
+    _DSPARK_PROBE_DONE.add(key)
+    return True
+
+
+_DSPARK_ABLATE_MARKOV = os.environ.get("DSPARK_ABLATE_MARKOV", "").strip().lower()
+_DSPARK_SKIP_D2T = os.environ.get("DSPARK_SKIP_D2T", "0").strip() == "1"
+# --- DSPARK PROBE END ------------------------------------------------------
 
 
 # split hidden states along dimension of sequence
@@ -1439,11 +1461,24 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                     num_blk = logits.shape[0]
                     draft_token_ids = self._dspark_draft_buffer[:num_blk]
                     draft_token_ids[:, 0].copy_(self._dspark_seed_buffer[:num_blk])
-                    self._dspark_sample(
-                        logits,
-                        draft_token_ids,
-                        sample_hidden_states,
-                    )
+                    # --- DSPARK PROBE BEGIN ---
+                    if _dspark_probe_once("dspark_branch"):
+                        logger.info(
+                            "[dspark-probe] N=%d num_query_per_req=%s "
+                            "sample_from_anchor=%s raw_logits=%s block=%s "
+                            "num_indices=%d lmhead_tp=%s ablate_markov=%r skip_d2t=%s",
+                            self.num_speculative_tokens,
+                            getattr(self, "num_query_per_req", None),
+                            getattr(self, "sample_from_anchor", None),
+                            tuple(raw_logits.shape),
+                            tuple(logits.shape),
+                            num_indices,
+                            lmhead_tp_enable(),
+                            _DSPARK_ABLATE_MARKOV,
+                            _DSPARK_SKIP_D2T,
+                        )
+                    # --- DSPARK PROBE END ---
+                    self._dspark_sample(logits, draft_token_ids)
             else:
                 logits = self.model.compute_logits(sample_hidden_states)
                 if lmhead_tp_enable():
@@ -1619,7 +1654,6 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         self,
         logits: torch.Tensor,
         draft_token_ids: torch.Tensor,
-        sample_hidden_states: torch.Tensor,
     ) -> None:
         """Sequential DSpark Markov sampling over one block of draft logits.
         Adds the MarkovHead transition bias to the base logits left-to-right.
@@ -1633,27 +1667,20 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
         next Markov embedding (``markov_w1`` is defined over the target vocab)
         and are later verified against target tokens by the rejection sampler.
         """
-        num_blocks = logits.shape[0]
-        hidden_by_step = sample_hidden_states[
-            : num_blocks * self.num_speculative_tokens
-        ].view(num_blocks, self.num_speculative_tokens, -1)
-        markov_step = getattr(self.model, "markov_step", None)
-        markov_init_state = getattr(self.model, "markov_init_state", None)
-        markov_state = (
-            markov_init_state(num_blocks)
-            if markov_step is not None and markov_init_state is not None
-            else None
-        )
         for idx in range(self.num_speculative_tokens):
-            if markov_step is not None and markov_state is not None:
-                markov_state, logits_bias = markov_step(
-                    markov_state,
-                    draft_token_ids[:, idx],
-                    hidden_by_step[:, idx],
+            markov_emb = self.model.markov_embed(draft_token_ids[:, idx])
+            logits_bias = self.model.markov_bias(markov_emb)
+            # --- DSPARK PROBE BEGIN ---
+            if _dspark_probe_once("dspark_sample"):
+                d2t = getattr(self.model, "draft_id_to_target_id", None)
+                logger.info(
+                    "[dspark-probe] step0 logits=%s bias=%s seed=%s d2t_head=%s",
+                    tuple(logits.shape),
+                    tuple(logits_bias.shape),
+                    draft_token_ids[:2, 0].tolist(),
+                    None if d2t is None else d2t[:4].tolist(),
                 )
-            else:
-                markov_emb = self.model.markov_embed(draft_token_ids[:, idx])
-                logits_bias = self.model.markov_bias(markov_emb)
+            # --- DSPARK PROBE END ---
             if logits_bias.shape[-1] != logits.shape[-1]:
                 if logits_bias.shape[-1] < logits.shape[-1]:
                     padded_bias = logits[:, idx].new_zeros((*logits_bias.shape[:-1], logits.shape[-1]))
@@ -1661,10 +1688,25 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
                     logits_bias = padded_bias
                 else:
                     logits_bias = logits_bias[..., : logits.shape[-1]]
-            logits[:, idx].add_(logits_bias)
+            # --- DSPARK PROBE BEGIN: Markov ablation ---
+            if _DSPARK_ABLATE_MARKOV == "skip":
+                pass  # do not add the bias at all
+            else:
+                if _DSPARK_ABLATE_MARKOV == "zero":
+                    logits_bias = torch.zeros_like(logits_bias)
+                logits[:, idx].add_(logits_bias)
+            # --- DSPARK PROBE END ---
             draft_ids = logits[:, idx].argmax(dim=-1)
             if hasattr(self.model, "map_draft_to_target"):
-                draft_ids = self.model.map_draft_to_target(draft_ids)
+                if _DSPARK_SKIP_D2T:
+                    if _dspark_probe_once("dspark_skip_d2t"):
+                        logger.info(
+                            "[dspark-probe] DSPARK_SKIP_D2T=1 -> ids stay in draft "
+                            "space, e.g. %s",
+                            draft_ids[:4].tolist(),
+                        )
+                else:
+                    draft_ids = self.model.map_draft_to_target(draft_ids)
             draft_token_ids[:, idx + 1].copy_(draft_ids)
 
     def set_inputs_first_pass(
@@ -2528,3 +2570,4 @@ class AscendSpecDecodeBaseProposer(SpecDecodeBaseProposer):
             buf[num_actual_tokens:num_input_tokens].fill_(-1)
         for buf in getattr(self, "_per_group_context_slot_mapping_buffers", {}).values():
             buf[self._dflash_num_context :].fill_(-1)
+

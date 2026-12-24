@@ -1,8 +1,7 @@
-import pytest
 from transformers import Qwen3Config
 from vllm.config import SpeculativeConfig
 
-from vllm_ascend.patch.platform.patch_speculative_config import _update_dspark, hf_config_override
+from vllm_ascend.patch.platform.patch_speculative_config import hf_config_override
 from vllm_ascend.transformers_utils.configs.kimi_k3 import K3DSparkConfig
 
 
@@ -55,35 +54,3 @@ def test_legacy_qwen3_dspark_config_is_normalized_before_model_inspection():
     assert normalized.target_layer_ids == [7, 23, 51, 67, 83]
     assert normalized.block_size == 7
     assert normalized.pad_token_id == 163839
-
-
-@pytest.mark.parametrize(
-    "flags,expected",
-    [
-        ({}, False),
-        ({"sample_from_anchor": True}, True),
-        ({"sample_from_anchor": False}, False),
-        ({"dspark_bonus_anchor": True}, False),
-        ({"dspark_bonus_anchor": False}, True),
-        ({"sample_from_anchor": True, "dspark_bonus_anchor": False}, True),
-        ({"sample_from_anchor": False, "dspark_bonus_anchor": True}, False),
-    ],
-)
-def test_dspark_anchor_layout(flags, expected):
-    config = {"aux_hidden_state_layer_ids": [19, 28, 37], "mask_token_id": 139, **flags}
-    result = {}
-    _update_dspark(config, result)
-    assert result["sample_from_anchor"] is expected
-    assert result["dspark_bonus_anchor"] is not expected
-
-
-@pytest.mark.parametrize("value", [True, False])
-def test_dspark_inconsistent_flags(value):
-    config = {
-        "aux_hidden_state_layer_ids": [19, 28, 37],
-        "mask_token_id": 139,
-        "sample_from_anchor": value,
-        "dspark_bonus_anchor": value,
-    }
-    with pytest.raises(ValueError, match="Conflicting DSpark"):
-        _update_dspark(config, {})

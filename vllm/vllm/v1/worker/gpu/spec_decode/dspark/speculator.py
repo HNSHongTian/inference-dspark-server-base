@@ -106,7 +106,6 @@ class DSparkSpeculator(DFlashSpeculator):
         base_logits = self.model.compute_draft_logits(sample_hidden)
         vocab_size = base_logits.shape[-1]
         base_logits = base_logits.view(num_reqs, n_spec, vocab_size)
-        hidden_by_step = sample_hidden.view(num_reqs, n_spec, -1)
 
         idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
         sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)
@@ -114,23 +113,11 @@ class DSparkSpeculator(DFlashSpeculator):
         # Anchor (bonus) token per request = the input id at query offset 0,
         # read via the precomputed persistent index (fixed buffer for capture).
         prev = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
-        markov_step = getattr(self.model, "markov_step", None)
-        markov_init_state = getattr(self.model, "markov_init_state", None)
-        markov_state = (
-            markov_init_state(num_reqs)
-            if markov_step is not None and markov_init_state is not None
-            else None
-        )
 
         for i in range(n_spec):
             # Sequential stage: Markov bias from the previously sampled token.
-            if markov_step is not None and markov_state is not None:
-                markov_state, bias = markov_step(
-                    markov_state, prev, hidden_by_step[:, i]
-                )
-            else:
-                markov_embed = self.model.markov_embed(prev)
-                bias = self.model.markov_bias(markov_embed)
+            markov_embed = self.model.markov_embed(prev)
+            bias = self.model.markov_bias(markov_embed)
             logits_i = base_logits[:, i] + bias
             if self.draft_logits is not None:
                 # Probabilistic: sample in target vocab (a reduced draft vocab is

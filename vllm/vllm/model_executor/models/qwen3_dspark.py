@@ -21,7 +21,6 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
-from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -35,13 +34,12 @@ logger = init_logger(__name__)
 
 
 class DSparkMarkovHead(nn.Module):
-    """Sequential transition-bias head.
+    """Sequential transition-bias head (low-rank V x r, r x V).
 
     ``markov_w1[token]`` embeds the previously sampled token (target vocab,
     ``vocab_size``); ``markov_w2`` projects it to a draft-vocab bias
-    (``draft_vocab_size``) added to the base draft logits. Vanilla heads use
-    the embedding directly, while gated and RNN heads also consume each draft
-    position's backbone hidden state.
+    (``draft_vocab_size``) added to the base draft logits. The two sizes
+    coincide for full-vocab drafts.
     """
 
     def __init__(
@@ -50,19 +48,8 @@ class DSparkMarkovHead(nn.Module):
         draft_vocab_size: int,
         markov_rank: int,
         prefix: str,
-        hidden_size: int | None = None,
-        head_type: str = "vanilla",
     ) -> None:
         super().__init__()
-        if head_type not in ("vanilla", "gated", "rnn"):
-            raise ValueError(f"Unsupported markov_head_type: {head_type!r}")
-        if head_type != "vanilla" and hidden_size is None:
-            raise ValueError(
-                f"markov_head_type={head_type!r} requires hidden_size"
-            )
-        self.head_type = head_type
-        self.hidden_size = hidden_size
-        self.markov_rank = markov_rank
         # TODO(ben): profile for which (if any) it makes sense to replicate or TP-shard
         self.markov_w1 = VocabParallelEmbedding(
             vocab_size, markov_rank, prefix=maybe_prefix(prefix, "markov_w1")
@@ -70,73 +57,10 @@ class DSparkMarkovHead(nn.Module):
         self.markov_w2 = ParallelLMHead(
             draft_vocab_size, markov_rank, prefix=maybe_prefix(prefix, "markov_w2")
         )
-        if head_type == "gated":
-            assert hidden_size is not None
-            self.gate_proj = ReplicatedLinear(
-                hidden_size + markov_rank,
-                markov_rank,
-                bias=True,
-                return_bias=False,
-                prefix=maybe_prefix(prefix, "gate_proj"),
-            )
-        elif head_type == "rnn":
-            assert hidden_size is not None
-            self.joint_proj = ReplicatedLinear(
-                2 * markov_rank + hidden_size,
-                3 * markov_rank,
-                bias=True,
-                return_bias=False,
-                prefix=maybe_prefix(prefix, "joint_proj"),
-            )
 
     def embed(self, token_ids: torch.Tensor) -> torch.Tensor:
         """r-dim Markov embedding of ``token_ids`` ([B] -> [B, r])."""
         return self.markov_w1(token_ids)
-
-    def init_state(
-        self,
-        batch_size: int,
-        *,
-        device: torch.device | None = None,
-        dtype: torch.dtype | None = None,
-    ) -> torch.Tensor:
-        """Create the zero-initialized recurrent state for a draft block."""
-        weight = self.markov_w1.weight
-        return torch.zeros(
-            batch_size,
-            self.markov_rank,
-            dtype=dtype or weight.dtype,
-            device=device or weight.device,
-        )
-
-    def step(
-        self,
-        state: torch.Tensor,
-        prev_emb: torch.Tensor,
-        hidden_states: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Apply one sequential head step.
-
-        Returns the next recurrent state and the embedding passed to
-        ``markov_w2``. For vanilla heads, the latter is ``prev_emb``.
-        """
-        if self.head_type == "vanilla":
-            return state, prev_emb
-
-        hidden_states = hidden_states.to(prev_emb.dtype)
-        if self.head_type == "gated":
-            gate = torch.sigmoid(
-                self.gate_proj(torch.cat([hidden_states, prev_emb], dim=-1))
-            )
-            return state, gate * prev_emb
-
-        joint = self.joint_proj(
-            torch.cat([state, prev_emb, hidden_states], dim=-1)
-        )
-        gate_raw, candidate, output = joint.chunk(3, dim=-1)
-        gate = torch.sigmoid(gate_raw)
-        next_state = gate * state + (1.0 - gate) * torch.tanh(candidate)
-        return next_state, torch.tanh(output)
 
     def bias(self, markov_embed: torch.Tensor, logits_processor) -> torch.Tensor:
         """Vocab-size transition bias from a Markov embedding ([B, r] -> [B, V])."""
@@ -165,8 +89,6 @@ class Qwen3DSparkModel(DFlashQwen3Model):
             draft_vocab_size,
             config.markov_rank,
             prefix=maybe_prefix(prefix, "markov_head"),
-            hidden_size=config.hidden_size,
-            head_type=getattr(config, "markov_head_type", "vanilla") or "vanilla",
         )
 
 
@@ -180,9 +102,6 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
         target_layer_num = vllm_config.model_config.get_num_layers(
             vllm_config.parallel_config
         )
-        # Reserve the native MTP layer index without changing local weight keys.
-        if "mtp1_dspark6" in (vllm_config.additional_config or {}):
-            target_layer_num += 1
         self.model = Qwen3DSparkModel(
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "model"),
@@ -226,28 +145,6 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
 
     def markov_bias(self, markov_embed: torch.Tensor) -> torch.Tensor:
         return self.model.markov_head.bias(markov_embed, self.logits_processor)
-
-    def markov_init_state(
-        self,
-        batch_size: int,
-        *,
-        device: torch.device | None = None,
-        dtype: torch.dtype | None = None,
-    ) -> torch.Tensor:
-        return self.model.markov_head.init_state(
-            batch_size, device=device, dtype=dtype
-        )
-
-    def markov_step(
-        self,
-        state: torch.Tensor,
-        token_ids: torch.Tensor,
-        hidden_states: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        head = self.model.markov_head
-        prev_emb = head.embed(token_ids)
-        state, markov_embed = head.step(state, prev_emb, hidden_states)
-        return state, head.bias(markov_embed, self.logits_processor)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         model_weights = {}
