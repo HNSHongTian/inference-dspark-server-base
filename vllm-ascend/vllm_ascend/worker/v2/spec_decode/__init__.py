@@ -29,12 +29,6 @@ def init_speculator(
     """
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
-    if "mtp1_dspark6" in (vllm_config.additional_config or {}):
-        if not speculative_config.use_dspark():
-            raise ValueError("mtp1_dspark6 requires method=dspark")
-        from .mtp1_dspark6 import AscendMTP1DSpark6
-
-        return AscendMTP1DSpark6(vllm_config, device)
     if speculative_config.use_dspark():
         from vllm_ascend.worker.v2.spec_decode.dspark.speculator import (
             AscendDSparkSpeculator,

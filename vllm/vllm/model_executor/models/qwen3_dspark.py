@@ -102,9 +102,6 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
         target_layer_num = vllm_config.model_config.get_num_layers(
             vllm_config.parallel_config
         )
-        # Reserve the native MTP layer index without changing local weight keys.
-        if "mtp1_dspark6" in (vllm_config.additional_config or {}):
-            target_layer_num += 1
         self.model = Qwen3DSparkModel(
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "model"),
