@@ -131,6 +131,8 @@ class NativeWorker:
             "rank": self.rank,
             "speculator": type(draft).__name__,
             "verifier": type(runner.rejection_sampler).__name__,
+            "aligned_calls": getattr(runner.rejection_sampler, "aligned_calls", None),
+            "fallback_calls": getattr(runner.rejection_sampler, "fallback_calls", None),
             "anchor": draft.sample_from_anchor,
             "queries": draft.num_query_per_req,
             "file": inspect.getfile(type(draft)),
@@ -155,6 +157,9 @@ def configure():
     p.add_argument("--respect-eos", action="store_true", default=None)
     p.add_argument("--limit", type=int, default=0, help="First N eligible prompts, 0=all")
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument(
+        "--aligned-greedy", action="store_true", help="Opt in to Ascend V2 AlignedGreedy and check every TP rank"
+    )
     p.add_argument("--prepare-only", action="store_true")
     a = p.parse_args()
     cfg = {
@@ -197,6 +202,8 @@ def configure():
         cfg["extra"] = json.loads(cfg["extra"])
     for key in ("mtp1_dspark6", "dspark_aligned_greedy"):
         cfg["extra"].pop(key, None)
+    if a.aligned_greedy:
+        cfg["extra"]["dspark_aligned_greedy"] = True
     return a, cfg
 
 
@@ -223,6 +230,19 @@ def prepare(a, cfg):
     dump(a.out / "manifest.json", manifest)
     print(manifest, flush=True)
     return manifest
+
+
+def check_calls(before, after):
+    def counters(snapshot):
+        return {w["rank"]: (w["aligned_calls"], w["fallback_calls"]) for w in snapshot}
+
+    start, end = counters(before), counters(after)
+    if start.keys() != end.keys() or len(start) != len(after) or any(w["verifier"] != "AlignedGreedy" for w in after):
+        raise RuntimeError("Verifier or TP ranks changed")
+    calls = {end[r][0] - start[r][0] for r in start}
+    if len(calls) != 1 or min(calls) <= 0 or any(end[r][1] != start[r][1] for r in start):
+        raise RuntimeError(f"AlignedGreedy inactive, inconsistent or fell back: {start} -> {end}")
+    return calls.pop()
 
 
 def main():
@@ -272,16 +292,17 @@ def main():
     )
     workers = engine.collective_rpc("native_info")
     dump(a.out / "workers.json", workers)
+    expected = "AlignedGreedy" if a.aligned_greedy else "RejectionSampler"
     if sorted(w["rank"] for w in workers) != list(range(cfg["tp"])) or any(
         w["speculator"] != "AscendDSparkSpeculator"
-        or w["verifier"] != "RejectionSampler"
+        or w["verifier"] != expected
         or not w["anchor"]
         or w["queries"] != 7
         or not Path(w["file"]).resolve().is_relative_to(root / "vllm-ascend")
         for w in workers
     ):
         raise RuntimeError(f"Unexpected DSpark runtime: {workers}")
-    print("Native DSpark confirmed", workers[0], flush=True)
+    print("DSpark confirmed", workers[0], flush=True)
     params = SamplingParams(temperature=0, max_tokens=cfg["tokens"], ignore_eos=not cfg["respect_eos"])
     totals = [0] * 10
     elapsed = generated = 0
@@ -303,7 +324,13 @@ def main():
                 stats(counts)
             print(
                 json.dumps(
-                    {"index": r["index"], "prompt_len": len(r["ids"]), "counts": counts, "output": ids, "seconds": seconds}
+                    {
+                        "index": r["index"],
+                        "prompt_len": len(r["ids"]),
+                        "counts": counts,
+                        "output": ids,
+                        "seconds": seconds,
+                    }
                 ),
                 file=f,
                 flush=True,
@@ -312,6 +339,7 @@ def main():
             elapsed += seconds
             generated += len(ids)
             summary = {
+                "verifier": expected,
                 "prompts": i,
                 "skipped_long": manifest["skipped_long"],
                 "tokens": generated,
@@ -323,6 +351,15 @@ def main():
                 summary.update(stats(totals))
             dump(a.out / "summary.json", summary)
             print(f"{i}/{n} {100 * i / n:.1f}% AL={summary['AL']} tok/s={generated / elapsed:.2f}", flush=True)
+    if a.aligned_greedy:
+        after = engine.collective_rpc("native_info")
+        dump(a.out / "workers_after.json", after)
+        if totals[0]:
+            summary["aligned_calls_per_rank"] = check_calls(workers, after)
+            summary["fallback_calls_per_rank"] = 0
+        else:
+            summary["status"] = "NO_DRAFT_ROUNDS"
+        dump(a.out / "summary.json", summary)
     print(json.dumps(summary, indent=2))
 
 
