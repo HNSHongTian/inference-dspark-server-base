@@ -60,6 +60,14 @@ from vllm_ascend.worker.v2.utils import torch_cuda_wrapper
 class NPUModelRunner(GPUModelRunner):
     """Model runner for Ascend NPUs."""
 
+    def load_model(self, *args, **kwargs):
+        result = super().load_model(*args, **kwargs)
+        if (self.vllm_config.additional_config or {}).get("dspark_aligned_greedy") is True:
+            from vllm_ascend.worker.v2.spec_decode.dspark_aligned import install_aligned_greedy
+
+            install_aligned_greedy(self)
+        return result
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
@@ -140,6 +148,8 @@ class NPUModelRunner(GPUModelRunner):
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         with graph_manager_wrapper(self):
             super().initialize_kv_cache(kv_cache_config)
+            if hasattr(self.speculator, "validate_bound_caches"):
+                self.speculator.validate_bound_caches()
 
             # GPUModelRunner constructs the community PCP manager while initializing
             # the KV cache. Replace it with the Ascend subclass.
