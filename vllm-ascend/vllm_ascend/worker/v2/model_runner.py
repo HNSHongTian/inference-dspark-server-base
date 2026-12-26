@@ -148,6 +148,8 @@ class NPUModelRunner(GPUModelRunner):
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
         with graph_manager_wrapper(self):
             super().initialize_kv_cache(kv_cache_config)
+            if hasattr(self.speculator, "validate_bound_caches"):
+                self.speculator.validate_bound_caches()
 
             # GPUModelRunner constructs the community PCP manager while initializing
             # the KV cache. Replace it with the Ascend subclass.
@@ -386,6 +388,25 @@ class NPUModelRunner(GPUModelRunner):
         update_cos_sin(input_batch.positions)
 
         return input_batch
+
+    def add_requests(self, scheduler_output):
+        if getattr(self.speculator, "tree_enabled", False):
+            from vllm_ascend.worker.v2.spec_decode.mtp_tree import validate_sampling
+
+            for req in scheduler_output.scheduled_new_reqs:
+                validate_sampling(req.sampling_params)
+        return super().add_requests(scheduler_output)
+
+    def prepare_attn(self, input_batch):
+        physical = super().prepare_attn(input_batch)
+        if getattr(self.speculator, "tree_enabled", False) and input_batch.num_draft_tokens:
+            from vllm_ascend.worker.v2.spec_decode.mtp_tree import TreeStep
+
+            layout = self.speculator.tree_layout[input_batch.idx_mapping.long()]
+            input_batch.mtp_tree = TreeStep(input_batch, layout, self.model_config.hf_config.num_hidden_layers)
+            update_cos_sin(input_batch.positions)
+            self.speculator.tree_calls += 1
+        return physical
 
     def postprocess(
         self,

@@ -74,4 +74,9 @@ class AscendModelState(DefaultModelState):
             attn_state=input_batch.attn_state,
             for_cudagraph_capture=for_capture,
         )
+        tree = getattr(input_batch, "mtp_tree", None)
+        if tree is not None:
+            for metadata in self.attn_metadata.values():
+                if hasattr(metadata, "decode"):
+                    metadata.mtp_tree = tree
         return self.attn_metadata

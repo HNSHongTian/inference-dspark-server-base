@@ -1696,6 +1696,12 @@ class AscendMLAImpl(MLAAttentionImpl):
         # TODO: The CANN package is expected to support num_heads that are not
         # powers of 2 in 2026 Q2. Once supported, all padding operations under
         # `if self.head_padding > 0` in this function can be removed.
+        tree = getattr(attn_metadata, "mtp_tree", None)
+        if tree is not None and not tree.done:
+            return tree.attention(
+                self, q_nope, q_pe, k_nope, k_pe, block_size, attn_metadata,
+                torch_npu.npu_fused_infer_attention_score_v2,
+            )
         num_tokens = q_nope.size(0)
         # shape of knope/k_pe for npu graph mode should be:
         # [num_blocks, num_kv_heads, block_size, self.kv_lora_rank/self.qk_rope_head_dim]

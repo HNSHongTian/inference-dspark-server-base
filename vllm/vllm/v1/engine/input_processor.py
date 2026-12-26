@@ -86,6 +86,11 @@ class InputProcessor:
     ) -> None:
         """Raise `ValueError` if SamplingParams or PoolingParams is not valid."""
         if isinstance(params, SamplingParams):
+            if (self.vllm_config.additional_config or {}).get("enable_tree_mtp_dspark"):
+                # Reject history-dependent processors before scheduling a tree.
+                from vllm_ascend.worker.v2.spec_decode.mtp_tree import validate_sampling
+
+                validate_sampling(params)
             supported_generation_tasks = [
                 task for task in supported_tasks if task in GENERATION_TASKS
             ]

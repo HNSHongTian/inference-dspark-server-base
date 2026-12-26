@@ -21,6 +21,7 @@ from typing import Any, cast
 import torch
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -32,12 +33,29 @@ from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.attn_utils import build_attn_metadata_wrapper
 
 
+logger = init_logger(__name__)
+
+
 class AscendDSparkSpeculator(DSparkSpeculator):
     _speculator_name = "DSpark"
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
         self.input_batch: InputBatch | None = None
+        hf = self.draft_model_config.hf_config
+        logger.info(
+            "[DSpark Phase0] V2 chain block_size=%s configured_sample_from_anchor=%s "
+            "dspark_bonus_anchor=%s runtime_sample_from_anchor=%s num_query_per_req=%d "
+            "num_speculative_steps=%d mask_id=%s",
+            getattr(hf, "block_size", None),
+            getattr(hf, "sample_from_anchor", None),
+            getattr(hf, "dspark_bonus_anchor", None),
+            self.sample_from_anchor,
+            self.num_query_per_req,
+            self.num_speculative_steps,
+            self.parallel_drafting_token_id,
+        )
+        self._phase0_pending = vllm_config.model_config.enforce_eager
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         super().init_cudagraph_manager(cudagraph_mode)
@@ -132,7 +150,7 @@ class AscendDSparkSpeculator(DSparkSpeculator):
     ) -> torch.Tensor:
         self.input_batch = input_batch
         with build_attn_metadata_wrapper():
-            return super().propose(
+            result = super().propose(
                 input_batch,
                 attn_metadata,
                 slot_mappings,
@@ -150,3 +168,34 @@ class AscendDSparkSpeculator(DSparkSpeculator):
                 mm_inputs,
                 is_profile=is_profile,
             )
+        if self._phase0_pending and not (dummy_run or is_profile) and input_batch.num_reqs == 1:
+            # Eager diagnostic only. Copy one short vector, never log token IDs.
+            q = self.num_query_per_req
+            k = self.num_speculative_steps
+            ids = self.input_buffers.input_ids[:q]
+            idx = input_batch.idx_mapping[:1].long()
+            row = torch.cat([
+                num_sampled[:1].reshape(-1).long(),
+                (ids[:1] == last_sampled.reshape(-1)[idx]).long(),
+                (ids[1:] == self.parallel_drafting_token_id).all().reshape(1).long(),
+                self.input_buffers.positions[:q].long(),
+                self.sample_indices[:k].long(),
+                self.sample_pos[:k].long(),
+            ]).cpu().tolist()
+            if row[0] > 0:  # skip intermediate prefill chunks
+                self._phase0_pending = False
+                # Retain the first real query before later rounds reuse the buffers.
+                self._phase0_snapshot = {
+                    "anchor_ok": bool(row[1]),
+                    "masks_ok": bool(row[2]),
+                    "query_positions": row[3:3 + q],
+                    "sample_indices": row[3 + q:3 + q + k],
+                    "sample_positions": row[3 + q + k:],
+                }
+                logger.info(
+                    "[DSpark Phase0] anchor_ok=%s masks_ok=%s query_positions=%s "
+                    "sample_indices=%s sample_positions=%s",
+                    bool(row[1]), bool(row[2]), row[3:3 + q],
+                    row[3 + q:3 + q + k], row[3 + q + k:],
+                )
+        return result

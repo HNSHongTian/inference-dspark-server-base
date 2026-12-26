@@ -628,6 +628,7 @@ class EngineArgs:
     reasoning_parser_plugin: str | None = None
 
     speculative_config: dict[str, Any] | None = None
+    enable_tree_mtp_dspark: bool = False
     spec_method: str | None = None
     spec_model: str | None = None
     spec_tokens: int | None = None
@@ -1538,6 +1539,10 @@ class EngineArgs:
         vllm_group.add_argument(
             "--speculative-config", "-sc", **vllm_kwargs["speculative_config"]
         )
+        vllm_group.add_argument(
+            "--enable-tree-mtp-dspark", action="store_true",
+            help="Ascend V2 eager Xing4: fixed MTP first token + six DSpark tree nodes.",
+        )
         speculative_kwargs = get_kwargs(SpeculativeConfig)
         vllm_group.add_argument("--spec-method", **speculative_kwargs["method"])
         vllm_group.add_argument("--spec-model", **speculative_kwargs["model"])
@@ -2369,6 +2374,16 @@ class EngineArgs:
         if self.gdn_prefill_backend is not None:
             self.additional_config["gdn_prefill_backend"] = self.gdn_prefill_backend
 
+        if self.enable_tree_mtp_dspark:
+            if (speculative_config is None or not speculative_config.use_dspark()
+                    or speculative_config.num_speculative_tokens != 7
+                    or speculative_config.rejection_sample_method != "standard"
+                    or device_config.device_type != "npu"):
+                raise ValueError("--enable-tree-mtp-dspark requires Ascend DSpark B7 with standard rejection")
+            self.additional_config = dict(self.additional_config or {})
+            self.additional_config.setdefault("mtp1_dspark6", {})
+            self.additional_config.update(enable_tree_mtp_dspark=True, dspark_aligned_greedy=True)
+
         config = VllmConfig(
             model_config=model_config,
             cache_config=cache_config,
@@ -2398,6 +2413,8 @@ class EngineArgs:
             shutdown_timeout=self.shutdown_timeout,
         )
 
+        if self.enable_tree_mtp_dspark and not config.use_v2_model_runner:
+            raise ValueError("Tree MTP+DSpark requires VLLM_USE_V2_MODEL_RUNNER=1")
         return config
 
     def _check_feature_supported(self):

@@ -45,6 +45,8 @@ class AlignedGreedy:
             or sampler.use_fp64_gumbel
             or (states.temperature.np[batch.idx_mapping_np] != 0).any()
         ):
+            if getattr(batch, "mtp_tree", None) is not None:
+                raise RuntimeError("Tree cannot use linear rejection or stochastic sampling")
             self.fallback_calls += 1
             return native(logits, batch, draft_logits)
         num_nans = rs.get_num_nans(logits) if sampler.compute_nans else None
@@ -61,7 +63,16 @@ class AlignedGreedy:
             pos,
             apply_temperature=False,
         )
-        sampled, count = verify_prefix(picks, ids, batch.cu_num_logits, native.num_speculative_steps)
+        tree = getattr(batch, "mtp_tree", None)
+        if tree is None:
+            sampled, count = verify_prefix(picks, ids, batch.cu_num_logits, native.num_speculative_steps)
+        else:
+            from vllm.distributed import get_tp_group
+
+            if batch.has_structured_output_reqs or sampler.returns_logprobs(batch.idx_mapping_np):
+                raise ValueError("Tree requires plain greedy generation without logprobs")
+            picks = get_tp_group().broadcast(picks.contiguous(), src=0)
+            sampled, count = tree.finish(batch, picks, ids)
         logprobs = native._get_logprobs_tensors(
             batch,
             sampled,
